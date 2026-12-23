@@ -12,7 +12,7 @@ from urllib.parse import quote
 
 SPARQL_ENDPOINT = os.environ.get("SPARQL_ENDPOINT", "https://database-ir-anthology.srv.webis.de/")
 # The API of the database container that changes data (see ../database/README.md).
-MANAGER_URL = os.environ.get("MANAGER_URL", "http://localhost:7017").rstrip("/")
+MANAGER_URL = os.environ.get("MANAGER_URL", "https://database-ir-anthology.srv.webis.de/api").rstrip("/")
 # Only the manager needs it, plain queries don't. Must be the same as in the database container.
 SPARQL_ACCESS_TOKEN = os.environ.get("SPARQL_ACCESS_TOKEN", "")
 
