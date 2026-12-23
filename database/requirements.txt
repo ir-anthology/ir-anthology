@@ -1,0 +1,6 @@
+# Installed into a virtual environment by the Dockerfile (Python 3.12 in adfreiburg/qlever).
+# fastapi, httpx and pydantic: same versions as backend/requirements.txt.
+fastapi==0.138.1
+httpx==0.28.1
+pydantic==2.13.4
+uvicorn==0.58.0

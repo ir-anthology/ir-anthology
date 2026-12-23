@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fail if README.md's entrypoint flag table disagrees with run_qlever.sh.
+"""Fail if README.md's server flag table disagrees with manager/qlever.py.
 
 That table has drifted twice already (it exists because of a code-review finding
 that it had diverged in the first place), and the drift is invisible: the server
@@ -13,7 +13,9 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parents[1]
-RUN_SH = HERE / "run_qlever.sh"
+sys.path.insert(0, str(HERE))
+from manager.qlever import server_command  # noqa: E402  (standard library only)
+
 README = HERE / "README.md"
 
 # Flags intentionally absent from the table (none today; listed so adding one is a
@@ -21,26 +23,17 @@ README = HERE / "README.md"
 UNDOCUMENTED: set[str] = set()
 
 
-def flags_from_script() -> dict[str, str | None]:
-    # Anchored on the real command: a prose comment in the same file also mentions
-    # both "exec" and "qlever-server", and matching loosely picked that up instead.
-    line = next((l for l in RUN_SH.read_text().splitlines()
-                 if re.match(r"\s*exec\s+qlever-server\b", l)), None)
-    if line is None:
-        sys.exit(f"{RUN_SH}: no 'exec qlever-server ...' command found")
-    tokens = line.split()
-    tokens = tokens[tokens.index("qlever-server") + 1:]
+def flags_from_code() -> dict[str, str | None]:
+    # The parts that differ per start, as the README writes them.
+    tokens = server_command("data/index/<time>/anthology", 7016, "$SPARQL_ACCESS_TOKEN")[1:]
     flags: dict[str, str | None] = {}
     i = 0
     while i < len(tokens):
-        if tokens[i].startswith("-"):
-            if i + 1 < len(tokens) and not tokens[i + 1].startswith("-"):
-                flags[tokens[i]] = tokens[i + 1]
-                i += 2
-            else:
-                flags[tokens[i]] = None  # valueless, e.g. --enable-metrics
-                i += 1
+        if i + 1 < len(tokens) and not tokens[i + 1].startswith("-"):
+            flags[tokens[i]] = tokens[i + 1]
+            i += 2
         else:
+            flags[tokens[i]] = None  # valueless, e.g. --enable-metrics
             i += 1
     return flags
 
@@ -57,23 +50,23 @@ def flags_from_readme() -> dict[str, str | None]:
 
 
 def main() -> int:
-    script, doc = flags_from_script(), flags_from_readme()
+    code, doc = flags_from_code(), flags_from_readme()
     problems = []
-    for flag in sorted(set(script) | set(doc)):
+    for flag in sorted(set(code) | set(doc)):
         if flag in UNDOCUMENTED:
             continue
         if flag not in doc:
-            problems.append(f"  {flag}: passed as {script[flag]!r} by run_qlever.sh but ABSENT from the README table")
-        elif flag not in script:
-            problems.append(f"  {flag}: documented as {doc[flag]!r} but NOT passed by run_qlever.sh")
-        elif script[flag] != doc[flag]:
-            problems.append(f"  {flag}: run_qlever.sh passes {script[flag]!r}, README says {doc[flag]!r}")
+            problems.append(f"  {flag}: passed as {code[flag]!r} by manager/qlever.py but ABSENT from the README table")
+        elif flag not in code:
+            problems.append(f"  {flag}: documented as {doc[flag]!r} but NOT passed by manager/qlever.py")
+        elif code[flag] != doc[flag]:
+            problems.append(f"  {flag}: manager/qlever.py passes {code[flag]!r}, README says {doc[flag]!r}")
     if problems:
-        print("database/README.md's entrypoint flag table is out of step with run_qlever.sh:\n")
+        print("database/README.md's server flag table is out of step with manager/qlever.py:\n")
         print("\n".join(problems))
-        print("\nUpdate the table in README.md's 'Docker entrypoint (production)' section.")
+        print("\nUpdate the table in README.md's 'Server flags' section.")
         return 1
-    print(f"flag table matches run_qlever.sh ({len(script)} flags)")
+    print(f"flag table matches manager/qlever.py ({len(code)} flags)")
     return 0
 
 
