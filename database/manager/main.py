@@ -145,7 +145,7 @@ async def lifespan(app: FastAPI):
     manager.qlever.stop()
 
 
-app = FastAPI(title="IR Anthology database manager", description=__doc__, lifespan=lifespan)
+app = FastAPI(title="IR Anthology database manager", description=__doc__, lifespan=lifespan, root_path="/api")
 
 
 @app.exception_handler(DblpError)
