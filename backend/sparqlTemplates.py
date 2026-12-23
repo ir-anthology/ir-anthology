@@ -45,28 +45,43 @@ LIMIT $LIMIT
 OFFSET $OFFSET
 '''
 
+# The CORE rank (ex:coreRank, see SCHEMA.md) is joined AFTER the aggregation, in
+# the outer query: inside the body it would be joined onto every publication x
+# author row instead of onto the ~40 venue rows. The Workshops row's synthetic URI
+# has no rank, so it stays unranked.
 VENUE_TABLE_TEMPLATE = f'''
 {_ENTITY_TABLE_PREFIXES}
-SELECT (?venue_label AS ?Entity)
-  (?venue_URI AS ?URI)
-  (COUNT(DISTINCT ?author_label)      AS ?Authors)
-  (COUNT(DISTINCT ?publication_label) AS ?Publications)
-  (STRAFTER(STR(?venue_rdf_type), "#") AS ?VenueType)
+SELECT ?Entity ?URI ?Authors ?Publications ?VenueType ?Rank
 WHERE {{
+  {{
+    SELECT (?venue_label AS ?Entity)
+      (?venue_URI AS ?URI)
+      (COUNT(DISTINCT ?author_label)      AS ?Authors)
+      (COUNT(DISTINCT ?publication_label) AS ?Publications)
+      (STRAFTER(STR(?venue_rdf_type), "#") AS ?VenueType)
+      ?venue_sort
+    WHERE {{
 {_ENTITY_TABLE_BODY}
-  # sort key mirroring the frontend's venueDisplayLabel: the venue's abbreviation
-  # (last parenthesized group of the title, else the uppercased URI tail) — the
-  # Entity column displays abbreviations, so Entity sorting must order by them
-  BIND(UCASE(IF(REGEX(?venue_label, "\\\\(([^)]+)\\\\)"),
-                REPLACE(?venue_label, "^.*\\\\(([^)]+)\\\\).*$", "$1"),
-                REPLACE(STR(?venue_URI), "^.*/", ""))) AS ?venue_sort)
-  OPTIONAL {{
-    ?venue_URI a ?venue_rdf_type .
-    VALUES ?venue_rdf_type {{ dblp:Conference dblp:Journal }}
+      # sort key mirroring the frontend's venueDisplayLabel: the venue's abbreviation
+      # (last parenthesized group of the title, else the uppercased URI tail) — the
+      # Entity column displays abbreviations, so Entity sorting must order by them
+      BIND(UCASE(IF(REGEX(?venue_label, "\\\\(([^)]+)\\\\)"),
+                    REPLACE(?venue_label, "^.*\\\\(([^)]+)\\\\).*$", "$1"),
+                    REPLACE(STR(?venue_URI), "^.*/", ""))) AS ?venue_sort)
+      OPTIONAL {{
+        ?venue_URI a ?venue_rdf_type .
+        VALUES ?venue_rdf_type {{ dblp:Conference dblp:Journal }}
+      }}
+    }}
+    GROUP BY ?venue_label ?venue_URI ?venue_sort ?venue_rdf_type
+    HAVING (BOUND(?venue_label))
   }}
+  OPTIONAL {{ ?URI ex:coreRank ?Rank }}
+  # Rank sort keys (used via TableSpec.sort_orders): CORE's own order A* > A > B > C,
+  # then any other CORE value (e.g. "Australasian B", "Unranked"), then no rank.
+  BIND(IF(?Rank = "A*", 1, IF(?Rank = "A", 2, IF(?Rank = "B", 3, IF(?Rank = "C", 4, 5)))) AS ?rank_order)
+  BIND(IF(BOUND(?Rank), 0, 1) AS ?rank_missing)
 }}
-GROUP BY ?venue_label ?venue_URI ?venue_sort ?venue_rdf_type
-HAVING (BOUND(?venue_label))
 $ORDER
 LIMIT $LIMIT
 OFFSET $OFFSET
@@ -713,6 +728,9 @@ class TableSpec:
     allowed_sorts: frozenset[str]
     # Columns that sort by a different variable than they display.
     sort_aliases: dict[str, str] | None = None
+    # Columns that need more than one sort key: the full ORDER BY condition list,
+    # with {dir} where the requested direction goes (see parse_order).
+    sort_orders: dict[str, str] | None = None
     # Set together: the per-year count template merged in by main._merge_year_counts,
     # and the raw triple-pattern variable its $SEED must target (see build_year_seed).
     year_counts_template: str | None = None
@@ -728,8 +746,11 @@ TABLES: dict[str, TableSpec] = {
     ),
     "Venue": TableSpec(
         template=VENUE_TABLE_TEMPLATE,
-        allowed_sorts=frozenset({"Entity", "Publications", "Authors"}),
+        allowed_sorts=frozenset({"Entity", "Publications", "Authors", "Rank"}),
         sort_aliases={"Entity": "venue_sort"},
+        # Venues without a rank stay at the bottom in both directions; venues with
+        # the same rank are ordered by abbreviation, so paging is deterministic.
+        sort_orders={"Rank": "ASC(?rank_missing) {dir}(?rank_order) ASC(?venue_sort)"},
         year_counts_template=VENUE_YEAR_COUNTS_TEMPLATE,
         year_seed_var="?stream_URI",
     ),
@@ -772,7 +793,7 @@ def build_year_seed(entity: str, bindings: list) -> str | None:
     values = " ".join(f"<{u}>" for u in uris)
     return f"VALUES {TABLES[entity].year_seed_var} {{ {values} }}"
 
-def parse_order(sort_by: str | None, order: str, allowed: set[str] | None = None, aliases: dict[str, str] | None = None) -> str:
+def parse_order(sort_by: str | None, order: str, allowed: set[str] | None = None, aliases: dict[str, str] | None = None, orders: dict[str, str] | None = None) -> str:
     # The frontend always sends explicit sort params. This static fallback is only a
     # safety net for malformed or legacy requests: LIMIT/OFFSET paging without an
     # ORDER BY would be nondeterministic, and ?Entity exists in every table template.
@@ -781,8 +802,12 @@ def parse_order(sort_by: str | None, order: str, allowed: set[str] | None = None
 
     # some columns sort by a different variable than they display (e.g. the venues
     # Entity column shows abbreviations and sorts by ?venue_sort)
-    sort_var = (aliases or {}).get(sort_by, sort_by)
     direction = "ASC" if (order or '').upper() == 'ASC' else 'DESC'
+    # some columns need several sort keys (e.g. the venues Rank column keeps
+    # unranked venues last in both directions)
+    if sort_by in (orders or {}):
+        return "ORDER BY " + orders[sort_by].format(dir=direction)
+    sort_var = (aliases or {}).get(sort_by, sort_by)
     return f"ORDER BY {direction}(?{sort_var})"
 
 def get_label_var(entity_type: str) -> str:
@@ -799,7 +824,7 @@ def get_label_var(entity_type: str) -> str:
 _SAFE_FILTER_KEY = re.compile(r'^[A-Za-z][A-Za-z0-9]*$')
 
 def sparql_str_escape(s: str) -> str:
-    """Escape a string for use inside a SPARQL "..." literal. Shared with dblp_fetch."""
+    """Escape a string for use inside a SPARQL "..." literal."""
     return s.replace('\\', '\\\\').replace('"', '\\"')
 
 def build_filters(search_params: dict[str, str]) -> str :

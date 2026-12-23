@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate the warm-up/pin queries that database/run_qlever.sh fires at startup.
+"""Generate the warm-up/pin queries that the database manager (database/manager/qlever.py) sends after each start.
 
 WHY THIS IS GENERATED AND NOT HAND-WRITTEN: QLever's cache key is the query string
 itself. A hand-copied warm-up stops matching the moment anyone edits a template —
@@ -44,7 +44,7 @@ TABLE_CONFIG_TS = REPO / "frontend" / "src" / "lib" / "tableConfig.ts"
 # TableParams defaults in main.py: page 1, limit 50.
 LIMIT, OFFSET = 50, 0
 
-# Output basename per entity. Purely a generator concern (run_qlever.sh globs
+# Output basename per entity. Purely a generator concern (the manager globs
 # warmup/*.rq, so the names are cosmetic) — everything that actually shapes a query
 # now comes from sparqlTemplates.TABLES.
 OUTPUT_NAMES = {"Author": "authors", "Venue": "venues", "Year": "years", "Publication": "publications"}
@@ -84,12 +84,12 @@ def read_default_sorts() -> dict[str, tuple[str, str]]:
     return sorts
 
 
-def render_table(template: str, sort_by: str, order: str, aliases) -> str:
+def render_table(template: str, sort_by: str, order: str, aliases, orders=None) -> str:
     """Exactly what main._run_table_page() builds for an unfiltered first page."""
     return T.compose_table_query(
         template,
         filters="",
-        order=T.parse_order(sort_by, order, None, aliases),
+        order=T.parse_order(sort_by, order, None, aliases, orders),
         limit=LIMIT,
         offset=OFFSET,
     )
@@ -164,7 +164,7 @@ def main_() -> int:
             raise SystemExit(f"no OUTPUT_NAMES entry for new entity {entity!r} in {Path(__file__).name}")
         name = OUTPUT_NAMES[entity]
         sort_by, order = default_sorts[entity]
-        table_query = render_table(spec.template, sort_by, order, spec.sort_aliases)
+        table_query = render_table(spec.template, sort_by, order, spec.sort_aliases, spec.sort_orders)
         rendered[f"{name}.rq"] = table_query
 
         if spec.year_counts_template is None or not seeds_possible:

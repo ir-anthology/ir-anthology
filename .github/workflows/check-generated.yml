@@ -37,7 +37,7 @@ jobs:
             exit 1
           fi
 
-  # database/README.md's entrypoint flag table vs the flags run_qlever.sh actually
+  # database/README.md's server flag table vs the flags manager/qlever.py actually
   # passes. That table has drifted twice; the drift is invisible at runtime because
   # the server happily runs on the real flags while the docs describe different ones.
   qlever-flags:
@@ -47,5 +47,19 @@ jobs:
         uses: actions/checkout@v6
 
       # stdlib-only and offline, so no dependency install is needed.
-      - name: Check the entrypoint flag table matches run_qlever.sh
+      - name: Check the server flag table matches manager/qlever.py
         run: python3 database/scripts/check_readme_flags.py
+
+  database-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      # Without QLever, the tests of the running manager are skipped.
+      - name: Run the database tests
+        working-directory: database
+        run: |
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install --quiet -r requirements.txt
+          /tmp/venv/bin/python -m unittest discover -t . -s tests -v

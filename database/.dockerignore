@@ -6,12 +6,14 @@
 Dockerfile*
 README.md
 
-# Runtime-mutable/shared state: patches are written by the backend admin panel and
-# applied live via the mounted DATA_PATH volume, not something a fresh image build
-# should bake in. The rest of data/ (chunks + qlever index files) is intentionally
-# NOT excluded — the production image is built with pre-fetched/indexed data already
-# in place ("baked-in data", see README.md's Docker entrypoint section).
+# Changes at runtime: patches come from the admin panel, the index is built at every
+# start. The rest of data/ is intentionally NOT excluded, so that an image can be built
+# with data already in it (see "Docker entrypoint" in README.md).
 data/patches/
+data/index/
 
-# Repo tooling, not runtime: CI-only consistency checks.
+# Not needed at runtime: CI checks, tests, and what Python creates locally.
 scripts/
+tests/
+.venv/
+__pycache__/

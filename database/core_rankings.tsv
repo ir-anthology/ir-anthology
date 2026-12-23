@@ -1,0 +1,18 @@
+stream	core_id	core_acronym	core_title	edition	rank
+https://dblp.org/streams/journals/ftir	565		Foundations and Trends in Information Retrieval	CORE2020	Survey/review
+https://dblp.org/streams/journals/ipm	507		Information Processing and Management	CORE2020	A
+https://dblp.org/streams/journals/ir	425		Information Retrieval	CORE2020	B
+https://dblp.org/streams/journals/jasis	662		Journal of the Association for Information Science and Technology (was Journal of the American Society for Information Science and Technology)	CORE2020	A*
+https://dblp.org/streams/journals/tois	504		ACM Transactions on Information Systems	CORE2020	A
+https://dblp.org/streams/journals/tweb	461		ACM Transactions on the Web	CORE2020	B
+https://dblp.org/streams/journals/www	456		World Wide Web	CORE2020	A
+https://dblp.org/streams/conf/adcs	1954	ADCS	Australasian Document Computing Symposium	ICORE2026	Australasian B
+https://dblp.org/streams/conf/chiir	2335	CHIIR	ACM SIGIR Conference on Human Information Interaction And Retrieval	ICORE2026	B
+https://dblp.org/streams/conf/cikm	25	CIKM	ACM International Conference on Information and Knowledge Management	ICORE2026	A
+https://dblp.org/streams/conf/ecir	483	ECIR	European Conference on Information Retrieval	ICORE2026	A
+https://dblp.org/streams/conf/ictir	2202	ICTIR	International Conference on the Theory of Information Retrieval	ICORE2026	Unranked
+https://dblp.org/streams/conf/mir	44	ICMR	International Conference on Multimedia Retrieval (previously MIR)	ICORE2026	B
+https://dblp.org/streams/conf/sigir	29	SIGIR	ACM International Conference on Research and Development in Information Retrieval	ICORE2026	A*
+https://dblp.org/streams/conf/spire	1418	SPIRE	International Symposium on String Processing and Information Retrieval	ICORE2026	C
+https://dblp.org/streams/conf/wsdm	31	WSDM	ACM International Conference on Web Search and Data Mining	ICORE2026	A
+https://dblp.org/streams/conf/www	1548	WWW	International World Wide Web Conference	ICORE2026	A*

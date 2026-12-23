@@ -11,7 +11,7 @@
 # dataset should have a short DESCRIPTION, ideally with a date.
 [data]
 NAME         = data/test
-GET_DATA_CMD = ./get_data.sh
+GET_DATA_CMD = python3 get_data.py
 DESCRIPTION  = Get the test data in form of a smaller graph from dblp via construct
 FORMAT = nt
 
