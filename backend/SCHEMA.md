@@ -15,7 +15,7 @@ is scoped to "what do I need to know to write one more correct query."
 
 This store holds a filtered slice of [DBLP](https://dblp.org)'s RDF graph (the
 `dblp:` schema) — Information Retrieval journals, conferences, and workshops only,
-see `../database/README.md`'s "Covered streams" — plus a two-term extension this
+see `../database/README.md`'s "Covered streams" — plus an extension this
 project adds itself (`ex:`). Core entities:
 
 - **Publication** (`dblp:Publication`, typed more specifically via `dblp:bibtexType`
@@ -28,12 +28,32 @@ project adds itself (`ex:`). Core entities:
 
 **Workshops are not a separate entity type at the data level.** They're ordinary
 `dblp:Stream` nodes additionally typed `ex:Workshop` at import time (see
-`../database/add_workshop_stream.rq`). The application layer — both this backend's
+`../database/dblp/fetch.py`). The application layer — both this backend's
 query templates and the frontend — collapses every `ex:Workshop`-typed stream into
 one synthetic pseudo-venue, `<https://dblp.org/workshops>`, labeled "Workshops". A
-query iterating "venues" that doesn't know this idiom will see 44 separate workshop
+query iterating "venues" that doesn't know this idiom will see 45 separate workshop
 streams instead of the one aggregate row the UI actually shows — see the
 workshop-collapse gotcha below.
+
+## Differences from DBLP's own data
+
+A query that works on `sparql.dblp.org` can give a different result here, because this
+store deliberately differs from DBLP:
+
+| Difference | What it means for queries |
+|---|---|
+| **Only a subset** | Publications of the covered venues, plus imports from the admin panel. A person's publication list or count is therefore not their complete DBLP record. |
+| **`datacite:hasIdentifier` is dropped** | DBLP attaches identifiers to publications, persons and venues as blank nodes with a scheme (`datacite:usesIdentifierScheme`) and a value. We drop the pointers to these nodes and don't store the nodes, so queries by identifier scheme return nothing. The identifiers themselves are still there as normal properties, see below. |
+| **Signatures have IRIs** | In DBLP they are blank nodes; here `<https://ir.webis.de/kg/signature/{dblp key}/a1>` (`a` author, `e` editor), see gotcha 3. |
+| **Added data** | `ex:` terms (workshop type, conference year, CORE rank, citation counts), `c4o:`/`cito:` citations from OpenAlex, and custom workshops: streams `<https://ir.webis.de/anthology/venues/workshops+{abbreviation}>` that don't exist in DBLP, linked with `dblp:publishedInStream`. |
+
+Where to find the identifiers instead of `datacite:hasIdentifier`:
+
+| Identifier | Property |
+|---|---|
+| DOI, ISBN, ISSN, OMID, ORCID, Wikidata | `dblp:doi`, `dblp:isbn`, `dblp:issn`, `dblp:omid`, `dblp:orcid`, `dblp:wikidata` |
+| GND, ISNI, VIAF, Library of Congress, URN | `owl:sameAs` (a link that contains the ID) |
+| Google Scholar, ACM, IEEE, zbMATH, GitHub, LinkedIn, Twitter, ResearchGate, … | `dblp:webpage`, sometimes `dblp:homepage` (the profile link; recognise the type by its domain) |
 
 ## Prefixes
 
@@ -42,6 +62,8 @@ workshop-collapse gotcha below.
 | `dblp:` | `https://dblp.org/rdf/schema#` | [schema.rdf](https://dblp.org/rdf/schema.rdf), [docu](https://dblp.org/rdf/docu/) | DBLP's own vocabulary. This project uses a subset — see below. |
 | `bibtex:` | `http://purl.org/net/nknouf/ns/bibtex#` | [ontology source](http://purl.org/net/nknouf/ns/bibtex) | Community BibTeX-entry-type vocabulary. Used only for the three entry-type classes below. |
 | `ex:` | `https://ir.webis.de/kg#` | — (this file) | This project's own extension. No upstream docs exist; fully defined below. |
+| `c4o:` | `http://purl.org/spar/c4o/` | [C4O](http://purl.org/spar/c4o) | SPAR citation-count ontology: dated citation-count observations, written by `../database/get_citations.py`. |
+| `cito:` | `http://purl.org/spar/cito/` | [CiTO](http://purl.org/spar/cito) | SPAR citation ontology. Used only for `cito:cites` between two IR Anthology publications. |
 | `rdf:` | `http://www.w3.org/1999/02/22-rdf-syntax-ns#` | — | Standard; used only for `?x a ?type` / `rdf:type` triples. |
 | `xsd:` | `http://www.w3.org/2001/XMLSchema#` | — | **Declared in most templates but never actually used** — safe to omit in new queries. |
 
@@ -55,8 +77,8 @@ and are not meant to be used interchangeably** — this is an intentional design
 not an inconsistency to "fix":
 
 - **`ex:yearOfConference`** — this project's own property, injected at import time
-  (`../database/get_data.sh` step 3 / `dblp_fetch.py`'s `_extract_year_of_conference()`,
-  which regex-extracts a year from a proceedings title) specifically onto conference
+  (`year_in_title()` in `../database/dblp/fetch.py`, which takes the last year in a
+  proceedings title) specifically onto conference
   proceedings. This is the one used by the entity-table templates
   (`_ENTITY_TABLE_BODY`, shared by `AUTHOR_TABLE_TEMPLATE` / `VENUE_TABLE_TEMPLATE` /
   `YEARS_TABLE_TEMPLATE` / `PUBLICATION_TABLE_TEMPLATE`) and the venue/workshop
@@ -113,7 +135,10 @@ FILTER(
 `dblp:hasSignature` links a publication to `dblp:AuthorSignature` nodes carrying
 `dblp:signatureOrdinal` (position), `dblp:signatureCreator` (the Creator IRI), and
 `dblp:signatureDblpName` (display name at time of publication — may differ from the
-Creator's current `dblp:primaryCreatorName`, e.g. after a name change/merge). Since
+Creator's current `dblp:primaryCreatorName`, e.g. after a name change/merge). In DBLP
+these nodes are blank; here they have IRIs built from publication, role and position,
+`<https://ir.webis.de/kg/signature/conf/adcs/Brkic02/a1>` (`a` author, `e` editor). Use
+the properties, don't parse the IRI. Since
 SPARQL's `GROUP_CONCAT` can't preserve per-value ordinal ordering natively, every
 template needing an ordered author or editor list packs both into one string:
 
@@ -136,7 +161,7 @@ Every template uses `dblp:authoredBy` to link a publication to its authors, **ex
 `PERSON_TEMPLATE` (backing `GET /api/people/{id}`), which uses `dblp:createdBy`
 instead. DBLP's own schema has both `dblp:authoredBy` and `dblp:editedBy` as more
 specific properties, with `dblp:createdBy` appearing to be an umbrella covering both —
-consistent with `dblp_fetch.py`'s person-import query, which does
+consistent with the person import (`by_person()` in `../database/dblp/queries.py`), which does
 `{?pub dblp:authoredBy <person>} UNION {?pub dblp:editedBy <person>}` when *fetching*
 a person's data. Whether `PERSON_TEMPLATE` uses `dblp:createdBy` deliberately (so a
 person's detail page also picks up publications they edited, not just authored) or
@@ -165,8 +190,14 @@ FILTER NOT EXISTS {
 
 | Term | Kind | Meaning |
 |---|---|---|
-| `ex:Workshop` | Class | Marks a `dblp:Stream` as a workshop (in addition to whatever native DBLP type it may also carry). Injected at import time by `../database/add_workshop_stream.rq`. See gotcha 2 for the venue-collapse idiom this enables. |
+| `ex:Workshop` | Class | Marks a `dblp:Stream` as a workshop (in addition to whatever native DBLP type it may also carry). Injected at import time by `../database/dblp/fetch.py`. See gotcha 2 for the venue-collapse idiom this enables. |
+| `ex:coreRank` | Property (domain: `dblp:Stream`; range: `xsd:string`) | The venue's CORE rank, verbatim from the CORE list: usually `"A*"`, `"A"`, `"B"`, `"C"`, but also e.g. `"Australasian B"`, `"Unranked"`, `"Survey/review"`. At most one per stream; only on streams listed in `../database/core_rankings.tsv` (no workshops). It is the venue's current rank and says nothing about the rank in a given year. |
+| `ex:coreRankEdition` | Property (domain: `dblp:Stream`; range: `xsd:string`) | The CORE list `ex:coreRank` comes from: `"ICORE2026"` for conferences, `"CORE2020"` for journals (CORE's last journal list). |
 | `ex:yearOfConference` | Property (domain: conference-proceedings `bibtex:Proceedings` entities; range: `xsd:string`, a bare year like `"2023"`) | The true conference-event year, regex-extracted from a proceedings title at import time. See gotcha 1. |
+| `ex:citationCount` | Property (domain: `dblp:Publication`; range: `xsd:integer`) | OpenAlex citation count, for sorting/filtering (typed, so `ORDER BY`, `FILTER(?n >= 10)`, `SUM`/`AVG` are numeric; JSON results report it as `xsd:int`). Same value as the publication's `c4o:hasGlobalCitationFrequency` observation, which also carries source and date. **Absent = not matched to OpenAlex, not zero** — use `OPTIONAL`, never default to 0. Written by `../database/get_citations.py`. |
+| `ex:openAlexWork` | Property (domain: `dblp:Publication`; range: IRI `https://openalex.org/W…`) | The matched OpenAlex work. |
+| `ex:openAlexReferenceCount` | Property (domain: `dblp:Publication`; range: `xsd:integer`) | Length of the paper's reference list in OpenAlex (all references, not only those inside the anthology). **`0` = OpenAlex has no references for it**, so its missing outgoing `cito:cites` mean "unknown", not "cites nothing in the anthology". Only on matched publications. |
+| `ex:openAlexMatch` | Property (domain: `dblp:Publication`; range: `"doi"` or `"title"`) | How the work was matched: by DOI, or by identical title ±1 year with a shared author name (papers without DOI, mostly CLEF/TREC). |
 
 ### `dblp:` — used subset (canonical definitions: [schema.rdf](https://dblp.org/rdf/schema.rdf) / [docu](https://dblp.org/rdf/docu/))
 
@@ -204,6 +235,17 @@ FILTER NOT EXISTS {
 | `dblp:publishedInSeries`, `dblp:publishedInSeriesVolume` | Book series metadata (Proceedings). |
 | `dblp:publishedInJournalVolume`, `dblp:publishedInJournalVolumeIssue` | Journal volume/issue (Articles). |
 | `dblp:monthOfPublication` | Publication month, where DBLP has it. |
+
+### `c4o:` / `cito:` — citations (written by `../database/get_citations.py`)
+
+| Term | Meaning |
+|---|---|
+| `c4o:hasGlobalCitationFrequency` | Publication → its citation-count observation `<https://ir.webis.de/kg/citation-count/openalex/{dblp key}>` (one per source). |
+| `c4o:GlobalCitationCount` | Class of that observation. |
+| `c4o:hasGlobalCountValue` | The count (`xsd:integer`). |
+| `c4o:hasGlobalCountSource` | Where it came from: `<https://openalex.org/>`. |
+| `c4o:hasGlobalCountDate` | When it was fetched (`xsd:date`). Typed, so `FILTER(?d = "2026-12-22")` matches **nothing** — compare with `"2026-12-22"^^xsd:date` or `STR(?d)` — the same reason the query templates wrap `?year` in `STR()` (it mixes `xsd:gYear` from `dblp:yearOfPublication` with plain-string `ex:yearOfConference`). |
+| `cito:cites` | Publication → publication it cites, **both** in the IR Anthology (from OpenAlex `referenced_works`). Citations from or to works outside the anthology are not stored; only covers matched publications. **Incomplete by construction:** a publication only gets outgoing edges if OpenAlex has its reference list, which it lacks for some works (how many is not measured; likely CEUR/TREC-style working notes). So a paper with no outgoing `cito:cites` may simply have unknown references (check `ex:openAlexReferenceCount`: `0` = unknown), and a "cited by" list (`?citing cito:cites <P>`) shows only citing papers inside the anthology — far fewer than `ex:citationCount`, which counts all of OpenAlex. |
 
 ### `bibtex:` — used subset
 
@@ -274,12 +316,16 @@ PREFIX dblp: <https://dblp.org/rdf/schema#>
 PREFIX xsd:  <http://www.w3.org/2001/XMLSchema#>
 PREFIX ex: <https://ir.webis.de/kg#>
 
-SELECT (?venue_label AS ?Entity)
-  (?venue_URI AS ?URI)
-  (COUNT(DISTINCT ?author_label)      AS ?Authors)
-  (COUNT(DISTINCT ?publication_label) AS ?Publications)
-  (STRAFTER(STR(?venue_rdf_type), "#") AS ?VenueType)
+SELECT ?Entity ?URI ?Authors ?Publications ?VenueType ?Rank
 WHERE {
+  {
+    SELECT (?venue_label AS ?Entity)
+      (?venue_URI AS ?URI)
+      (COUNT(DISTINCT ?author_label)      AS ?Authors)
+      (COUNT(DISTINCT ?publication_label) AS ?Publications)
+      (STRAFTER(STR(?venue_rdf_type), "#") AS ?VenueType)
+      ?venue_sort
+    WHERE {
 
   ?publication_URI dblp:title ?publication_label ;
                    dblp:yearOfPublication ?pubYear ;
@@ -298,19 +344,26 @@ WHERE {
 
   $FILTERS
 
-  # sort key mirroring the frontend's venueDisplayLabel: the venue's abbreviation
-  # (last parenthesized group of the title, else the uppercased URI tail) — the
-  # Entity column displays abbreviations, so Entity sorting must order by them
-  BIND(UCASE(IF(REGEX(?venue_label, "\\(([^)]+)\\)"),
-                REPLACE(?venue_label, "^.*\\(([^)]+)\\).*$", "$1"),
-                REPLACE(STR(?venue_URI), "^.*/", ""))) AS ?venue_sort)
-  OPTIONAL {
-    ?venue_URI a ?venue_rdf_type .
-    VALUES ?venue_rdf_type { dblp:Conference dblp:Journal }
+      # sort key mirroring the frontend's venueDisplayLabel: the venue's abbreviation
+      # (last parenthesized group of the title, else the uppercased URI tail) — the
+      # Entity column displays abbreviations, so Entity sorting must order by them
+      BIND(UCASE(IF(REGEX(?venue_label, "\\(([^)]+)\\)"),
+                    REPLACE(?venue_label, "^.*\\(([^)]+)\\).*$", "$1"),
+                    REPLACE(STR(?venue_URI), "^.*/", ""))) AS ?venue_sort)
+      OPTIONAL {
+        ?venue_URI a ?venue_rdf_type .
+        VALUES ?venue_rdf_type { dblp:Conference dblp:Journal }
+      }
+    }
+    GROUP BY ?venue_label ?venue_URI ?venue_sort ?venue_rdf_type
+    HAVING (BOUND(?venue_label))
   }
+  OPTIONAL { ?URI ex:coreRank ?Rank }
+  # Rank sort keys (used via TableSpec.sort_orders): CORE's own order A* > A > B > C,
+  # then any other CORE value (e.g. "Australasian B", "Unranked"), then no rank.
+  BIND(IF(?Rank = "A*", 1, IF(?Rank = "A", 2, IF(?Rank = "B", 3, IF(?Rank = "C", 4, 5)))) AS ?rank_order)
+  BIND(IF(BOUND(?Rank), 0, 1) AS ?rank_missing)
 }
-GROUP BY ?venue_label ?venue_URI ?venue_sort ?venue_rdf_type
-HAVING (BOUND(?venue_label))
 $ORDER
 LIMIT $LIMIT
 OFFSET $OFFSET

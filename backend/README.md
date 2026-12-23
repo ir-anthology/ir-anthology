@@ -1,6 +1,6 @@
 # IR Anthology — Backend
 
-FastAPI REST API that translates HTTP requests into SPARQL queries against a QLever triplestore, with DBLP import tooling and a GitLab-authenticated admin panel.
+FastAPI REST API that translates HTTP requests into SPARQL queries against a QLever triplestore, and passes the requests of the GitLab-authenticated admin panel on to the database's manager.
 
 ## Tech stack
 
@@ -23,10 +23,8 @@ backend/
 ├── requirements.txt     pinned direct dependencies (fastapi[standard], httpx, pydantic)
 ├── main.py              all route handlers, shared httpx client, SPARQL helpers, Pydantic models
 ├── auth_utils.py        require_admin dependency — GitLab userinfo check per request
-├── sparqlTemplates.py   all SPARQL SELECT/CONSTRUCT/INSERT string templates
-├── bibtex.py            BibTeX key derivation, Unicode escaping, entry formatting
-├── dblp_fetch.py        paginated CONSTRUCT queries against sparql.dblp.org, dedup, year extraction
-└── patches.py           patch file persistence (.nt + .meta.json sidecars) and INSERT DATA helpers
+├── sparqlTemplates.py   all SPARQL query templates
+└── bibtex.py            BibTeX key derivation, Unicode escaping, entry formatting
 ```
 
 ## Configuration
@@ -35,8 +33,11 @@ backend/
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `SPARQL_ACCESS_TOKEN` | `""` | Appended as `?access-token=<token>` to SPARQL write requests when non-empty |
-| `DATA_PATH` | `./data` | Root directory for the `patches/` subdirectory. The Docker image sets this to `/app/data`. |
+| `SPARQL_ENDPOINT` | `https://database-ir-anthology.srv.webis.de/` | Where queries go. Set it to `http://localhost:7016/` for a local database |
+| `MANAGER_URL` | `http://localhost:7017` | The database's manager API (see [`../database/README.md`](../database/README.md#manager)). **Must be set in production**; only the admin endpoints use it |
+| `SPARQL_ACCESS_TOKEN` | `""` | Sent to the manager. Must be the same as in the database container; plain queries don't need it |
+
+The backend stores nothing on disk and needs no volume.
 
 ### Hardcoded constants
 
@@ -44,8 +45,6 @@ These must be changed in source:
 
 | Constant | File | Value |
 |---|---|---|
-| `SPARQL_ENDPOINT` | `main.py` | `https://database-ir-anthology.srv.webis.de/` |
-| `DBLP_ENDPOINT` | `dblp_fetch.py` | `https://sparql.dblp.org/sparql` |
 | `GITLAB_URL` | `auth_utils.py` | `https://git.webis.de` |
 | `ADMIN_GROUP` | `auth_utils.py` | `auth/auth-webis-admin` |
 
@@ -67,7 +66,7 @@ fastapi run main.py     # production
 docker build -t ir-anthology-backend .
 docker run -p 8000:8000 \
   -e SPARQL_ACCESS_TOKEN=your_token \
-  -v /host/data:/app/data \
+  -e MANAGER_URL=http://database:7017 \
   ir-anthology-backend
 ```
 
@@ -128,6 +127,8 @@ Path segments labelled `{id}` are DBLP URIs with `/` replaced by `+` (see `get_u
 
 All admin endpoints require `Authorization: Bearer <token>` where the token is a valid GitLab OAuth2 access token for a member of the admin group.
 
+The backend only checks the user and passes the request on to the database's manager, whose errors it passes back. Additionally: 502 if the manager is not reachable or refuses the token, 504 if it doesn't answer in time, 503 while the database is starting.
+
 #### GET /api/admin/patches
 
 Returns all saved patch files with audit metadata.
@@ -143,31 +144,38 @@ Returns all saved patch files with audit metadata.
       "action": "import",
       "details": { "type": "conference", "iri": "https://dblp.org/...", "year": 2023 },
       "triples": 4521,
-      "live_applied": true
+      "state": "visible"
     }
   ]
 }
 ```
 
+| `state` | Meaning |
+|---|---|
+| `visible` | In the index |
+| `pending` | Saved, but not in the index yet (about 15 seconds, or until the running job is done) |
+| `covered` | The venues from the last refresh contain all of it, so the import isn't needed any more |
+| `not_found` | DBLP had nothing for it at the last refresh, so it isn't shown any more |
+
 #### DELETE /api/admin/patches/{filename}
 
-Deletes a patch's `.nt` and `.meta.json` files. If the patch's metadata says `live_applied: true`, first attempts to revert it from the live triplestore via `DELETE DATA` (built from the same N-Triples that were originally inserted). The files are removed from disk regardless of whether the live revert succeeds.
+Undoes an import: deletes the patch and starts a job (`reindex`) that removes its data from the index, except what the venues or other imports also contain (such as authors who have further publications).
 
-Response: `{ "filename": "...", "live_reverted": true | false | null }` — `null` means the patch was never applied live in the first place, so there was nothing to revert; `false` means the live revert was attempted and failed (files are still deleted). 404 if the patch doesn't exist; 500 if it exists but is missing its metadata sidecar (see [Patch files](#patch-files)).
+Response: `{ "filename": "..." }`. 404 if the patch doesn't exist.
 
 #### POST /api/admin/import
 
-Fetches data from DBLP and applies it to the live triplestore.
+Fetches data from DBLP, saves it and starts a job (`reindex`) that makes it visible, which takes about 15 seconds. Follow it with `GET /api/admin/jobs/current`. If another job is running, it starts after that one.
 
 ```json
-{ "iri": "https://dblp.org/db/conf/sigir", "type": "conference", "year": 2023 }
+{ "iri": "https://dblp.org/streams/conf/sigir", "type": "conference", "year": 2023 }
 ```
 
 `type` must be one of: `journal`, `conference`, `workshop`, `person`, `publication`. `year` is optional (ignored for `person` and `publication`).
 
-Response: `{ "filename": "...", "triples": 4521, "live_applied": true }`
+Response: `{ "filename": "...", "triples": 4521 }`
 
-`live_applied` is `false` if the SPARQL INSERT failed (the patch file is still saved). Returns 404 if DBLP returns no triples.
+404 if DBLP has no publications for it, 409 for a `workshop` import of a venue in `database/streams.txt` (it would turn the conference into a workshop), 422 for an invalid IRI, type or year.
 
 #### POST /api/admin/workshop/custom/preview
 
@@ -192,9 +200,29 @@ Creates a custom workshop stream from a specific set of proceedings IRIs (obtain
 }
 ```
 
-Response: `{ "filename": "...", "triples": 312, "live_applied": true }`
+Response: `{ "filename": "...", "triples": 312 }`, visible after the `reindex` job as above. 409 if another custom workshop with a different title already uses the abbreviation.
 
 Creates a synthetic stream at `https://ir.webis.de/anthology/venues/workshops+<abbreviation_lower>`, links the provided proceedings to it, and fetches all papers, authors, and signatures from DBLP.
+
+#### POST /api/admin/refresh, POST /api/admin/citations
+
+Start a job that fetches all data from DBLP again (including CORE rankings and citations), or only updates the citations from OpenAlex. Both re-index afterwards. They answer 202 with the state of the job, or 409 if a job is already running. If something fails, the current data stays. `?force=true` accepts new data even if it has less than 90% of the current publications.
+
+#### GET /api/admin/jobs/current
+
+The running job, or the last one, or `null` if there was none since the database started.
+
+```json
+{
+  "job": {
+    "kind": "refresh", "status": "running", "step": "Fetching from DBLP",
+    "started_at": "2026-12-23T09:30:41+00:00", "finished_at": null,
+    "error": null, "needs_force": false, "warnings": [], "log": ["== Fetching from DBLP", "…"]
+  }
+}
+```
+
+`status` is `running`, `succeeded` or `failed`. `needs_force` is `true` if the job only failed because of the 90% check.
 
 ## SPARQL query patterns
 
@@ -222,9 +250,9 @@ await client.post(
 
 **For the full RDF vocabulary and query idioms** (workshop-stream collapse, ordinal-encoded author lists, the `ex:yearOfConference`/`dblp:yearOfEvent` distinction, etc.) **see [`SCHEMA.md`](./SCHEMA.md)** — written for an LLM agent to use before writing new SPARQL against this store.
 
-### Write queries
+### Writes
 
-`sparql_update` POSTs with `Content-Type: application/sparql-update`. `patches.nt_to_sparql_insert()` wraps raw N-Triples lines in `INSERT DATA { ... }`. If `SPARQL_ACCESS_TOKEN` is set, it is appended as `?access-token=<token>` to the endpoint URL.
+The backend never writes to the database itself. `call_manager()` in `main.py` passes admin requests on to the manager.
 
 ## Authentication
 
@@ -234,25 +262,13 @@ No session, no JWT. Every request to an admin endpoint makes a live call to GitL
 2. `GET https://git.webis.de/oauth/userinfo` called with that token
 3. Non-200 response → HTTP 401 "Invalid or expired token"
 4. `groups` array in the response does not contain `auth/auth-webis-admin` → HTTP 403
-5. Full userinfo dict (with `name`, `email`) returned to the handler for audit logging
+5. Full userinfo dict (with `name`, `email`) returned to the handler; name and email are stored with each import
 
-## Patch files
+## Imports
 
-Each import writes two files to `DATA_PATH/patches/`:
+Fetching from DBLP, storing and undoing imports, and re-indexing is done by the database container, see [`../database/README.md`](../database/README.md#imports-and-undo).
 
-- `<timestamp>_<label>.nt` — raw N-Triples, applied to the live triplestore via `INSERT DATA`
-- `<timestamp>_<label>.meta.json` — audit sidecar: timestamp, user name/email, action type, input parameters, triple count, and whether the live apply succeeded
-
-`patches.list_patches()` drives the list from `.nt` files and merges in the sidecar. Every patch is expected to have both files — the sidecar is written in the same request right after the `.nt` file (see `import_from_dblp`/`add_custom_workshop` in `main.py`). A patch missing its sidecar indicates a bug, not an old/legacy patch; `DELETE /api/admin/patches/{filename}` treats that case as a 500, not a 404.
-
-## DBLP import
-
-`dblp_fetch.py` runs paginated SPARQL CONSTRUCT queries against `sparql.dblp.org` in pages of 100,000 triples until an empty page is returned. After each fetch:
-
-- `_dedup()` removes duplicate N-Triples lines
-- `_extract_year_of_conference()` scans proceedings title triples with a regex and injects `ex:yearOfConference` triples (e.g. a title containing "2023" produces `<proc_iri> ex:yearOfConference "2023" .`)
-
-`person` imports (`dblp_fetch.fetch_person()`) are **not** filtered by venue/stream — they pull every publication, authorship, editorship, and signature triple DBLP has for that person IRI, regardless of whether it's IR-relevant. Importing a person can add publications from streams this anthology doesn't otherwise track.
+`person` imports are **not** filtered by venue: they add every publication DBLP has for that person, regardless of whether it's IR-relevant, and so can add publications from streams this anthology doesn't otherwise track.
 
 ## BibTeX generation
 

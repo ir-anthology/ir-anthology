@@ -5,14 +5,15 @@ from pydantic import BaseModel
 import sparqlTemplates
 import bibtex as bibtex_helper
 import auth_utils
-import patches as patch_store
-import dblp_fetch
 import httpx
 import os
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from urllib.parse import quote
 
-SPARQL_ENDPOINT = "https://database-ir-anthology.srv.webis.de/"
+SPARQL_ENDPOINT = os.environ.get("SPARQL_ENDPOINT", "https://database-ir-anthology.srv.webis.de/")
+# The API of the database container that changes data (see ../database/README.md).
+MANAGER_URL = os.environ.get("MANAGER_URL", "http://localhost:7017").rstrip("/")
+# Only the manager needs it, plain queries don't. Must be the same as in the database container.
 SPARQL_ACCESS_TOKEN = os.environ.get("SPARQL_ACCESS_TOKEN", "")
 
 @asynccontextmanager
@@ -47,7 +48,7 @@ class TableParams(BaseModel):
     page: int | None = 1
     limit: int | None = 50
 
-async def _run_table_page(template: str, params: TableParams, request: Request, client: httpx.AsyncClient, allowed_sorts: set[str], sort_aliases: dict[str, str] | None = None) -> tuple[list, list, str]:
+async def _run_table_page(template: str, params: TableParams, request: Request, client: httpx.AsyncClient, allowed_sorts: set[str], sort_aliases: dict[str, str] | None = None, sort_orders: dict[str, str] | None = None) -> tuple[list, list, str]:
     """Run one page query of a per-entity table template; returns (vars, bindings, filters).
 
     Sorting policy lives in the frontend — it always sends explicit sort params.
@@ -62,7 +63,7 @@ async def _run_table_page(template: str, params: TableParams, request: Request, 
     query = sparqlTemplates.compose_table_query(
         template,
         filters=filters,
-        order=sparqlTemplates.parse_order(params.sort_by, params.order, allowed_sorts, sort_aliases),
+        order=sparqlTemplates.parse_order(params.sort_by, params.order, allowed_sorts, sort_aliases, sort_orders),
         limit=params.limit,
         offset=(params.page - 1) * params.limit,
     )
@@ -86,7 +87,7 @@ async def _entity_table(entity: str, params: TableParams, request: Request, clie
     """Run one entity table end to end from its TableSpec in sparqlTemplates.TABLES."""
     spec = sparqlTemplates.TABLES[entity]
     vars_, bindings, filters = await _run_table_page(
-        spec.template, params, request, client, spec.allowed_sorts, spec.sort_aliases)
+        spec.template, params, request, client, spec.allowed_sorts, spec.sort_aliases, spec.sort_orders)
     if spec.year_counts_template is None:
         return {"vars": vars_, "bindings": bindings}
     await _merge_year_counts(entity, spec.year_counts_template, filters, bindings, client)
@@ -231,6 +232,10 @@ async def read_publication(id: str, client: httpx.AsyncClient = Depends(get_clie
     flat = bibtex_helper.bindings_to_dict(vars_, bindings)
     return {"vars": vars_, "bindings": bindings, "bibtex": bibtex_helper.create_bibtex(flat)}
 
+# ---------------------------------------------------------------- admin
+# The backend checks that the user is an admin and passes the request on. The work itself
+# (DBLP, patch files, re-indexing) happens in the database container.
+
 class ImportRequest(BaseModel):
     iri: str
     type: str   # "journal" | "conference" | "workshop" | "person" | "publication"
@@ -243,59 +248,40 @@ class CustomWorkshopPreviewRequest(BaseModel):
     year: int | None = None
 
 
-class CustomWorkshopRequest(BaseModel):
-    abbreviation: str
-    title: str
-    year: int | None = None
+class CustomWorkshopRequest(CustomWorkshopPreviewRequest):
     proc_iris: list[str]
 
 
-@app.post("/api/admin/workshop/custom/preview")
-async def preview_custom_workshop(
-    body: CustomWorkshopPreviewRequest,
-    _user: dict = Depends(auth_utils.require_admin),
-    client: httpx.AsyncClient = Depends(get_client),
-) -> dict:
-    proceedings = await dblp_fetch._find_proceedings_by_title(
-        client, body.title, body.abbreviation, body.year
-    )
-    return {"proceedings": proceedings}
+async def call_manager(client: httpx.AsyncClient, method: str, path: str, **kwargs):
+    """Call the database manager and return its JSON answer. Its errors are passed on."""
+    try:
+        response = await client.request(
+            method, MANAGER_URL + path,
+            headers={"Authorization": f"Bearer {SPARQL_ACCESS_TOKEN}"},
+            # Imports wait for DBLP.
+            timeout=httpx.Timeout(10, read=600),
+            **kwargs,
+        )
+    except httpx.TimeoutException as exc:
+        raise HTTPException(504, "The database manager didn't answer in time") from exc
+    except httpx.HTTPError as exc:
+        raise HTTPException(502, f"The database manager is not reachable at {MANAGER_URL}") from exc
+    if response.is_success:
+        return response.json()
+    if response.status_code in (401, 403):  # our fault, not the user's: don't look like a login problem
+        raise HTTPException(502, "The database manager refused the backend's SPARQL_ACCESS_TOKEN")
+    try:
+        detail = response.json()["detail"]
+    except (ValueError, KeyError, TypeError):
+        detail = f"The database manager answered HTTP {response.status_code}"
+    if isinstance(detail, list):  # FastAPI's validation errors
+        detail = "Invalid value for " + ", ".join(str(error["loc"][-1]) for error in detail)
+    raise HTTPException(response.status_code, detail)
 
 
-@app.get("/api/admin/patches")
-async def get_patches(_user: dict = Depends(auth_utils.require_admin)):
-    return {"patches": patch_store.list_patches()}
-
-
-@app.delete("/api/admin/patches/{filename}")
-async def delete_patch(
-    filename: str,
-    _user: dict = Depends(auth_utils.require_admin),
-    client: httpx.AsyncClient = Depends(get_client),
-):
-    if not patch_store.patch_exists(filename):
-        raise HTTPException(404, f"Patch '{filename}' not found")
-
-    meta = patch_store.read_patch_meta(filename)
-    if meta is None:
-        # Every patch writes its .meta.json sidecar in the same request right after
-        # the .nt file (see import_from_dblp/add_custom_workshop) — a missing sidecar
-        # here means something went wrong writing it, not an old patch predating the
-        # metadata feature. That should not happen; surface it loudly rather than
-        # reporting the patch as not found.
-        raise HTTPException(500, f"Patch '{filename}' is missing its metadata sidecar")
-
-    live_reverted = None
-    if meta.get("live_applied"):
-        delete_query = patch_store.nt_to_sparql_delete(patch_store.read_patch(filename))
-        live_reverted = True
-        try:
-            await sparql_update(delete_query, client)
-        except (HTTPException, httpx.HTTPError):
-            live_reverted = False
-
-    patch_store.delete_patch_files(filename)
-    return {"filename": filename, "live_reverted": live_reverted}
+def user_info(user: dict) -> dict:
+    """Stored with each patch, so the admin page can show who imported what."""
+    return {"name": user.get("name") or "", "email": user.get("email") or ""}
 
 
 @app.post("/api/admin/import")
@@ -304,43 +290,17 @@ async def import_from_dblp(
     user: dict = Depends(auth_utils.require_admin),
     client: httpx.AsyncClient = Depends(get_client),
 ):
-    if body.type in ("journal", "conference"):
-        nt = await dblp_fetch.fetch_stream(client, body.iri, body.year, is_workshop=False)
-    elif body.type == "workshop":
-        nt = await dblp_fetch.fetch_stream(client, body.iri, body.year, is_workshop=True)
-    elif body.type == "person":
-        nt = await dblp_fetch.fetch_person(client, body.iri)
-    elif body.type == "publication":
-        nt = await dblp_fetch.fetch_publication(client, body.iri)
-    else:
-        raise HTTPException(400, f"Unknown type '{body.type}'")
+    return await call_manager(client, "POST", "/imports", json={**body.model_dump(), "user": user_info(user)})
 
-    if not nt.strip():
-        raise HTTPException(404, "No triples found for the given IRI — check that it exists in DBLP")
 
-    slug = body.iri.rstrip("/").split("/")[-1]
-    if body.year:
-        slug += f"-{body.year}"
-    filename = patch_store.save_patch(slug, nt)
-
-    sparql = patch_store.nt_to_sparql_insert(nt)
-    live_ok = True
-    try:
-        await sparql_update(sparql, client)
-    except (HTTPException, httpx.HTTPError):
-        live_ok = False
-
-    triple_count = sum(1 for line in nt.splitlines() if line.strip())
-    patch_store.save_patch_meta(filename, {
-        "timestamp": datetime.now(timezone.utc).isoformat(),
-        "user_name": user.get("name", ""),
-        "user_email": user.get("email", ""),
-        "action": "import",
-        "details": {"type": body.type, "iri": body.iri, "year": body.year},
-        "triples": triple_count,
-        "live_applied": live_ok,
-    })
-    return {"filename": filename, "triples": triple_count, "live_applied": live_ok}
+@app.post("/api/admin/workshop/custom/preview")
+async def preview_custom_workshop(
+    body: CustomWorkshopPreviewRequest,
+    _user: dict = Depends(auth_utils.require_admin),
+    client: httpx.AsyncClient = Depends(get_client),
+) -> dict:
+    params = body.model_dump(exclude_none=True)
+    return {"proceedings": await call_manager(client, "GET", "/proceedings", params=params)}
 
 
 @app.post("/api/admin/workshop/custom")
@@ -351,51 +311,54 @@ async def add_custom_workshop(
 ):
     if not body.proc_iris:
         raise HTTPException(400, "No proceedings selected")
-    nt = await dblp_fetch.fetch_custom_workshop(client, body.abbreviation, body.title, body.proc_iris)
-    if not nt.strip():
-        raise HTTPException(404, "No triples found for the given proceedings")
-
-    slug = f"custom-workshop-{body.abbreviation}"
-    if body.year:
-        slug += f"-{body.year}"
-    filename = patch_store.save_patch(slug, nt)
-
-    sparql = patch_store.nt_to_sparql_insert(nt)
-    live_ok = True
-    try:
-        await sparql_update(sparql, client)
-    except (HTTPException, httpx.HTTPError):
-        live_ok = False
-
-    triple_count = sum(1 for line in nt.splitlines() if line.strip())
-    patch_store.save_patch_meta(filename, {
-        "timestamp": datetime.now(timezone.utc).isoformat(),
-        "user_name": user.get("name", ""),
-        "user_email": user.get("email", ""),
-        "action": "custom_workshop",
-        "details": {
-            "abbreviation": body.abbreviation,
-            "title": body.title,
-            "year": body.year,
-            "proc_iris": body.proc_iris,
-        },
-        "triples": triple_count,
-        "live_applied": live_ok,
-    })
-    return {"filename": filename, "triples": triple_count, "live_applied": live_ok}
+    return await call_manager(client, "POST", "/imports/custom-workshop",
+                              json={**body.model_dump(), "user": user_info(user)})
 
 
-async def sparql_update(query: str, client: httpx.AsyncClient) -> None:
-    url = SPARQL_ENDPOINT
-    if SPARQL_ACCESS_TOKEN:
-        url += f"?access-token={SPARQL_ACCESS_TOKEN}"
-    response = await client.post(
-        url,
-        headers={"Content-Type": "application/sparql-update"},
-        content=query,
-    )
-    if not response.is_success:
-        raise HTTPException(500, f"Database update failed: {response.text}")
+@app.get("/api/admin/patches")
+async def get_patches(
+    _user: dict = Depends(auth_utils.require_admin),
+    client: httpx.AsyncClient = Depends(get_client),
+):
+    return {"patches": await call_manager(client, "GET", "/patches")}
+
+
+@app.delete("/api/admin/patches/{filename}")
+async def delete_patch(
+    filename: str,
+    _user: dict = Depends(auth_utils.require_admin),
+    client: httpx.AsyncClient = Depends(get_client),
+):
+    return await call_manager(client, "DELETE", f"/patches/{quote(filename, safe='')}")
+
+
+@app.post("/api/admin/refresh", status_code=202)
+async def refresh_data(
+    force: bool = False,
+    _user: dict = Depends(auth_utils.require_admin),
+    client: httpx.AsyncClient = Depends(get_client),
+):
+    """Start fetching all data from DBLP again; follow it with /api/admin/jobs/current."""
+    return await call_manager(client, "POST", "/refresh", params={"force": force})
+
+
+@app.post("/api/admin/citations", status_code=202)
+async def update_citations(
+    force: bool = False,
+    _user: dict = Depends(auth_utils.require_admin),
+    client: httpx.AsyncClient = Depends(get_client),
+):
+    """Start updating the citations from OpenAlex; follow it with /api/admin/jobs/current."""
+    return await call_manager(client, "POST", "/citations", params={"force": force})
+
+
+@app.get("/api/admin/jobs/current")
+async def get_current_job(
+    _user: dict = Depends(auth_utils.require_admin),
+    client: httpx.AsyncClient = Depends(get_client),
+):
+    """The running job, or the last one, or null if there was none since the start."""
+    return {"job": await call_manager(client, "GET", "/jobs/current")}
 
 
 async def sparql_post(query: str, client: httpx.AsyncClient) -> dict:
