@@ -16,8 +16,8 @@ Matching, recorded per publication in ex:openAlexMatch:
            the author lists share a name. A search costs 10 credits ($0.001), so this
            phase is capped by --title-budget-usd and its results, hits and misses,
            are cached; each run searches only papers not searched before and refreshes
-           the counts of earlier hits by ID (cheap). A full first pass over ~13.5k
-           papers costs about $13.5, or fills up over several runs at the default cap.
+           the counts of earlier hits by ID (cheap). A full first pass over ~16.6k
+           papers costs about $16.6, or fills up over several runs at the default cap.
 
 A publication without a match gets no citation triples: unknown, not zero.
 
@@ -79,7 +79,10 @@ PAPER_TYPES = {"Article", "Inproceedings"}
 # limits (boolean and semantic searches, long filters on topics) don't apply to our requests.
 REQUESTS_PER_SECOND = 25
 REQUESTS_PER_SECOND_KEYLESS = 8
-TITLE_SEARCH_USD = 0.001  # a search costs 10 credits; a filter lookup 1 credit ($0.0001)
+TITLE_SEARCH_USD = 0.001
+LOOKUP_USD = 0.0001  # one request with up to BATCH DOIs or work IDs
+MAX_FAILURES = 6  # of one request
+LONGEST_WAIT = 900  # seconds; if OpenAlex asks for more, today's budget is gone
 
 
 def log(msg):
@@ -87,7 +90,15 @@ def log(msg):
 
 
 class BudgetExhausted(Exception):
-    pass
+    """No more requests today."""
+
+
+class RequestFailed(Exception):
+    """OpenAlex didn't answer a request, not even after several attempts."""
+
+
+class Stopped(Exception):
+    """Another request has failed, so this one isn't needed any more."""
 
 
 # ---------------------------------------------------------------- N-Triples input
@@ -180,8 +191,9 @@ class OpenAlex:
         self.api_key = api_key
         self.workers = workers
         self.spent = 0.0
-        self.remaining = None  # USD left today, from the last response header
+        self.remaining = None  # USD left today plus prepaid, from the last response header
         self._lock = threading.Lock()
+        self._stop = threading.Event()  # ends all waiting, set when map() gives up
         self._interval = 1 / (REQUESTS_PER_SECOND if api_key else REQUESTS_PER_SECOND_KEYLESS)
         self._next_turn = 0.0
 
@@ -190,18 +202,28 @@ class OpenAlex:
         with self._lock:
             turn = max(time.monotonic(), self._next_turn)
             self._next_turn = turn + self._interval
-        time.sleep(max(0, turn - time.monotonic()))
+        self._wait(turn - time.monotonic())
+
+    def _wait(self, seconds):
+        if self._stop.wait(max(0, seconds)):
+            raise Stopped
+
+    def _pause_all(self, seconds, why):
+        """No worker sends anything for this time."""
+        with self._lock:
+            until = time.monotonic() + seconds
+            if until > self._next_turn + 1:  # else another worker has just said the same
+                log(f"  waiting {seconds:.0f} s: {why}")
+            self._next_turn = max(self._next_turn, until)
 
     def get(self, params):
-        if self.remaining is not None and self.remaining < 0.001:
-            raise BudgetExhausted("OpenAlex daily budget exhausted")
         params = dict(params)
         if self.api_key:
             params["api_key"] = self.api_key
         url = API + "?" + urllib.parse.urlencode(params)
         req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-        delay = 2
-        for attempt in range(6):
+        failures = 0
+        while True:
             self._wait_for_turn()  # retries count as well
             try:
                 with urllib.request.urlopen(req, timeout=120) as r:
@@ -209,33 +231,57 @@ class OpenAlex:
                     return json.load(r)
             except urllib.error.HTTPError as e:
                 self._account(e.headers)
-                if e.code == 429 and self.remaining is not None and self.remaining <= 0:
-                    raise BudgetExhausted("OpenAlex daily budget exhausted") from e
                 if e.code != 429 and e.code < 500:
                     raise  # 4xx other than rate limiting: the request itself is wrong
-                err = e
+                error, reason, retry_after = self._refusal(e)
+                if reason == "daily_budget" or retry_after > LONGEST_WAIT:
+                    raise BudgetExhausted(error) from e
+                if reason == "first_dollar":
+                    # A new account may spend its first $1 only at $0.10 per 5 minutes.
+                    # That is no failure: go on as soon as OpenAlex allows it.
+                    self._pause_all(retry_after or 60, error)
+                    continue
             except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
-                err = e
-            time.sleep(delay)
-            delay *= 2
-        raise RuntimeError(f"OpenAlex request failed after retries: {err}")
+                error, retry_after = str(e), 0
+            failures += 1
+            if failures == MAX_FAILURES:
+                raise RequestFailed(f"OpenAlex request failed {failures} times: {error}")
+            self._wait(max(retry_after, 2 ** failures))
+
+    @staticmethod
+    def _refusal(e):
+        """What OpenAlex says about an HTTP error: message, reason, seconds to wait. See
+        https://help.openalex.org/api/errors/#rate-limit-exceeded"""
+        try:
+            body = json.loads(e.read())
+        except (ValueError, OSError):
+            body = {}
+        if not isinstance(body, dict):
+            body = {}
+        try:
+            retry_after = float(e.headers.get("retry-after") or body.get("retryAfter") or 0)
+        except (AttributeError, TypeError, ValueError):
+            retry_after = 0
+        return f"HTTP {e.code}, {body.get('message') or e.reason}", body.get("reason"), retry_after
 
     def _account(self, headers):
         if headers is None:
             return
         cost = headers.get("x-ratelimit-cost-usd")
         rem = headers.get("x-ratelimit-remaining-usd")
+        prepaid = headers.get("x-ratelimit-prepaid-remaining-usd")
         with self._lock:
             if cost:
                 self.spent += float(cost)
             if rem:
-                self.remaining = float(rem)
+                self.remaining = float(rem) + float(prepaid or 0)
 
     def map(self, fn, items, label):
         """fn over items in parallel; results in input order. On the first exception,
-        requests not yet started are cancelled, running ones finish, and the exception
+        requests not yet sent are cancelled, running ones finish, and the exception
         is re-raised with `.partial` = {index: result} of every request that succeeded
         (so paid-for title searches are not lost)."""
+        self._stop.clear()
         with ThreadPoolExecutor(self.workers) as pool:
             futures = [pool.submit(fn, item) for item in items]
             try:
@@ -244,6 +290,7 @@ class OpenAlex:
                     if n % 1000 == 0:
                         log(f"  {label}: {n}/{len(items)}")
             except BaseException as e:
+                self._stop.set()
                 pool.shutdown(wait=True, cancel_futures=True)
                 e.partial = {i: f.result() for i, f in enumerate(futures)
                              if f.done() and not f.cancelled() and f.exception() is None}
@@ -388,9 +435,17 @@ def main():
         todo = [p for p in pubs
                 if kind[p] in PAPER_TYPES and p not in pub_work and title.get(p)
                 and (p not in cache or (args.retry_misses and not cache[p][0]))]
-        batch = todo[:int(args.title_budget_usd / TITLE_SEARCH_USD + 1e-9)]
-        log(f"phase 2: {len(todo)} papers without a match to search by title; "
-            f"{len(batch)} fit the budget of ${args.title_budget_usd:.2f}")
+        budget = args.title_budget_usd
+        if oa.remaining is not None:
+            # Leave enough for phase 3, which looks up all matches, also those found now.
+            # Without it the run would fail at the very end.
+            matches = sum(1 for work, _ in cache.values() if work) + budget / TITLE_SEARCH_USD
+            reserve = (matches / BATCH + 50) * LOOKUP_USD
+            budget = max(0, min(budget, oa.remaining - reserve))
+        batch = todo[:int(budget / TITLE_SEARCH_USD + 1e-9)]
+        log(f"phase 2: {len(todo)} papers without a match to search by title; {len(batch)} fit "
+            f"the budget of ${args.title_budget_usd:.2f}"
+            + (f" and what is left today (${oa.remaining:.2f})" if budget < args.title_budget_usd else ""))
 
         def search(p):
             try:
@@ -403,12 +458,12 @@ def main():
 
         try:
             found = dict(enumerate(oa.map(search, batch, "title searches")))
-        except BudgetExhausted as e:
-            log("  stopping title search: daily budget exhausted")
+        except (BudgetExhausted, RequestFailed) as e:
+            log(f"  stopping the title search, the rest follows in later runs: {e}")
             found = e.partial
         except BaseException as e:
             found = getattr(e, "partial", {})
-            raise  # network failure etc.: fail the run, but keep what was paid for
+            raise  # e.g. stopped by the manager: keep what was paid for
         finally:
             for i, work in (found or {}).items():
                 cache[batch[i]] = (work, today)
@@ -434,7 +489,7 @@ def main():
                     cache.pop(p, None)
             save_cache(cache_file, cache)
             log(f"  {len(gone)} cached works no longer exist; their papers will be searched again")
-    except BudgetExhausted as e:
+    except (BudgetExhausted, RequestFailed) as e:
         log(f"FAILED: {e}; {out_file} left unchanged (spent ${oa.spent:.4f})")
         return 1
 
